@@ -20,8 +20,8 @@ const REPOS_KEY = "@repos"; // sentinel "client" = the GitHub repos view
 const JENKINS_KEY = "@jenkins"; // sentinel "client" = the Jenkins troubleshooter
 const KAFKA_KEY = "@kafka"; // sentinel "client" = the Kafka certs view
 const MONGO_KEY = "@mongo"; // sentinel "client" = the Mongo certs view
+const AWS_KEY = "@aws"; // sentinel "client" = the AWS running-images view
 const SETTINGS_KEY = "@settings"; // sentinel "client" = the Settings view
-const AWS_KEY = "@aws"; // sentinel "client" = the AWS / rcx terminals view
 
 let CONFIG = { clients: [], repos: [] };
 let activeVpns = new Set();
@@ -31,6 +31,8 @@ let jkBranchMap = {};       // branch name -> job url (for the selected repo)
 let jkPoll = null;          // timer id for the active build-status poll
 let certApps = {};          // which desktop clients are installed (offsetexplorer/compass)
 let certVpns = [];          // known VPN names, for the per-bundle VPN override datalist
+let awsProfile = null;      // the AWS account (profile) currently open in the AWS view
+let awsPoll = null;         // timer id polling an in-progress ECS scan
 let selected = null; // client name, PROD_KEY, REPOS_KEY, JENKINS_KEY, or null for the picker
 
 function repoList() { return CONFIG.repos || []; }
@@ -132,6 +134,7 @@ function renderNav() {
 
 /* ---- views ---- */
 function render() {
+  if (selected !== AWS_KEY) stopAwsPoll();
   renderNav();
   if (selected === PROD_KEY) renderProdView();
   else if (selected === REPOS_KEY) renderReposView();
@@ -215,10 +218,10 @@ function renderPicker() {
   grid.append(mcard);
 
   const acard = el("button", "clientcard awscard");
-  acard.dataset.text = "aws rcx rcf sso login terminal profile sei mgm wu bp ta 7gt spwy dev7 prod perf";
+  acard.dataset.text = "aws ecs clusters running images deployed version account environment";
   acard.append(el("div", "cc-name", "AWS"));
-  acard.append(el("div", "cc-count", "rcx terminals · SSO login"));
-  acard.append(el("div", "cc-sub", "pick an env → opens a terminal, SSO-logs in, runs rcx"));
+  acard.append(el("div", "cc-count", "running images per env"));
+  acard.append(el("div", "cc-sub", "pick an account → ECS clusters grouped by env, with the image running in each"));
   acard.addEventListener("click", () => { location.hash = AWS_KEY; });
   grid.append(acard);
 
@@ -1229,379 +1232,6 @@ function fallbackCopy(text, done) {
   ta.remove();
 }
 
-/* ---- AWS accounts (pulled from SSO, cached; refresh = re-pull/sync) ---- */
-async function renderAwsView() {
-  const main = $("#main");
-  main.innerHTML = "";
-  $("#filter").value = "";
-  $("#filter").placeholder = "Filter AWS accounts…  (/ to focus)";
-
-  const head = el("div", "view-head");
-  const back = el("button", "backbtn", "← Clients");
-  back.addEventListener("click", showPicker);
-  head.append(back);
-  head.append(el("h1", "page-title", "AWS"));
-  const count = el("span", "count", "accounts");
-  head.append(count);
-  const login = el("button", "btn-ghost", "⎋ AWS SSO login");
-  login.style.marginLeft = "auto";
-  login.title = "Open a terminal and run aws sso login (browser opens once)";
-  login.addEventListener("click", () => awsLogin(login));
-  const refresh = el("button", "btn-ghost", "↻ Refresh");
-  refresh.title = "Re-pull all accounts from AWS SSO (sync) and update the cache";
-  refresh.addEventListener("click", () => awsRefresh(refresh));
-  head.append(login, refresh);
-  main.append(head);
-
-  const body = el("div");
-  body.append(el("div", "jk-sub", "Loading AWS accounts…"));
-  main.append(body);
-
-  let data;
-  try { data = await api("/api/aws/accounts"); }
-  catch (e) { body.innerHTML = ""; body.append(el("div", "jk-err", "✗ " + String(e))); return; }
-  body.innerHTML = "";
-
-  const info = el("div", "certs-root");
-  info.append(el("code", null, data.startUrl || "AWS SSO"));
-  info.append(document.createTextNode(data.loggedIn ? "  ·  signed in" : "  ·  not signed in"));
-  if (data.generatedAt) info.append(document.createTextNode("  ·  cached " + data.generatedAt.replace("T", " ")));
-  body.append(info);
-
-  const profiles = data.profiles || [];
-
-  // One-time cache: if nothing is cached yet and we're signed in, pull once.
-  // After that it's served from cache; use Refresh to re-sync.
-  if (!profiles.length) {
-    if (data.loggedIn) {
-      body.append(el("div", "jk-sub", "Pulling your accounts from AWS (first time)…"));
-      try {
-        const r = await api("/api/aws/pull", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-        if (r.ok) { renderAwsView(); return; }
-        body.innerHTML = ""; body.append(info); body.append(warnRow("Could not pull accounts: " + (r.error || "")));
-      } catch (e) { body.innerHTML = ""; body.append(info); body.append(warnRow("Pull failed: " + String(e))); }
-      count.textContent = "0 accounts";
-      return;
-    }
-    body.append(warnRow("Not signed in — press “AWS SSO login”, finish it in the browser, then press Refresh."));
-    count.textContent = "0 accounts";
-    return;
-  }
-
-  // Wiki-sourced environments (backend/tenant), grouped by profile. Built by
-  // sync_wiki_envs.py from the wiki + these pulled profiles — no bashrc needed.
-  let envsByProfile = {}, envMeta = {}, unmatchedEnvs = [];
-  try {
-    const ed = await api("/api/aws/envs");
-    envMeta = ed;
-    for (const e of (ed.envs || [])) {
-      if (e.profile) (envsByProfile[e.profile] = envsByProfile[e.profile] || []).push(e);
-      else unmatchedEnvs.push(e);
-    }
-  } catch (e) { /* envs optional; accounts still render */ }
-
-  const totalEnvs = Object.values(envsByProfile).reduce((n, a) => n + a.length, 0);
-  count.textContent = profiles.length + (profiles.length === 1 ? " account" : " accounts")
-    + (totalEnvs ? "  ·  " + totalEnvs + " envs" : "");
-  if (envMeta.generatedAt) info.append(document.createTextNode("  ·  envs " + envMeta.generatedAt.replace("T", " ")));
-  if (!envMeta.hasRcf) body.append(warnRow("rcf project dir not set — Open rcf needs it; configure in Settings or run sync."));
-
-  // Group accounts by client (profile without the -prod suffix). A group is a
-  // real client when it has environments or a dev/prod pair; lone infra accounts
-  // (monitoring, lm-aws-test, …) fall under "Others".
-  const CLIENT_ALIAS = { marriot: "marriott" };   // AWS account spelled "Marriot"
-  const baseOf = (prof) => { const b = prof.replace(/-prod$/, ""); return CLIENT_ALIAS[b] || b; };
-  const byClient = new Map();
-  for (const p of profiles) {
-    const b = baseOf(p.profile);
-    (byClient.get(b) || byClient.set(b, []).get(b)).push(p);
-  }
-  const clientGroups = [], others = [];
-  for (const [b, accts] of byClient) {
-    const hasEnv = accts.some(a => (envsByProfile[a.profile] || []).length);
-    if (hasEnv || accts.length > 1) clientGroups.push([b, accts]);
-    else others.push(...accts);
-  }
-  clientGroups.sort((a, b) => a[0].localeCompare(b[0]));
-  for (const [, accts] of clientGroups)         // dev before -prod within a client
-    accts.sort((x, y) => x.profile.length - y.profile.length || x.profile.localeCompare(y.profile));
-  others.sort((x, y) => x.profile.localeCompare(y.profile));
-
-  const section = (title, accts) => {
-    const grp = el("div", "aws-group");
-    grp.dataset.text = title.toLowerCase() + " " + accts.map(a => a.profile).join(" ");
-    grp.append(el("div", "aws-client", title));
-    const grid = el("div", "aws-grid");
-    for (const p of accts) grid.append(renderAwsAccount(p, data.session, envsByProfile[p.profile] || []));
-    grp.append(grid);
-    body.append(grp);
-  };
-  for (const [b, accts] of clientGroups) section(b.toUpperCase(), accts);
-  if (others.length) section("Others", others);
-
-  if (unmatchedEnvs.length) {
-    const note = el("div", "aws-warn");
-    note.append(el("span", "aws-warn-ic", "⚠"));
-    note.append(el("span", null, unmatchedEnvs.length + " wiki environment(s) have no AWS account yet: "
-      + unmatchedEnvs.map(e => e.backend.replace("RCX-", "") + "/" + e.tenant).join(", ")));
-    body.append(note);
-  }
-}
-
-function renderAwsAccount(p, session, envs) {
-  envs = envs || [];
-  const card = el("div", "awsacct");
-  card.dataset.text = (p.accountName + " " + p.profile + " " + p.accountId + " " + p.role
-    + " " + envs.map(e => e.backend + " " + e.tenant + " " + e.name).join(" ")).toLowerCase();
-  const row = el("div", "awsacct-row");
-  const inf = el("div", "awsenv-info awsacct-head");
-  const nameLine = el("div", "awsenv-name");
-  const caret = el("span", "awsacct-caret", envs.length ? "▸" : "");
-  nameLine.append(caret, document.createTextNode(p.accountName || p.profile));
-  inf.append(nameLine);
-  const meta = el("div", "awsenv-meta");
-  meta.append(el("span", "awsenv-tag", p.profile));
-  if (p.role) meta.append(el("span", "awsenv-sub", p.role));
-  meta.append(el("span", "awsenv-sub", p.accountId));
-  if (envs.length) meta.append(el("span", "awsenv-sub", envs.length + " env" + (envs.length === 1 ? "" : "s")));
-  inf.append(meta);
-  row.append(inf);
-  const openT = el("button", "btn-primary", "Open terminal");
-  openT.title = "Log in to profile " + p.profile + " and open rcf";
-  openT.addEventListener("click", () => openAwsProfileTerminal(p.profile, openT));
-  const cfgBtn = el("button", "btn-ghost", "Show config");
-  row.append(openT, cfgBtn);
-  card.append(row);
-
-  if (envs.length) {
-    const envWrap = el("div", "awsenv-list hidden");
-    for (const e of envs) envWrap.append(renderAwsEnvRow(e));
-    card.append(envWrap);
-    inf.style.cursor = "pointer";
-    inf.title = "Show environments";
-    inf.addEventListener("click", () => {
-      const open = !envWrap.classList.toggle("hidden");
-      caret.textContent = open ? "▾" : "▸";
-    });
-  }
-
-  const panel = el("pre", "aws-cfg hidden");
-  cfgBtn.addEventListener("click", () => {
-    const hidden = panel.classList.toggle("hidden");
-    cfgBtn.textContent = hidden ? "Show config" : "Hide config";
-    if (!hidden && !panel.dataset.filled) {
-      panel.dataset.filled = "1";
-      panel.textContent =
-        "[profile " + p.profile + "]\n" +
-        "sso_session = " + (session || "login") + "\n" +
-        "sso_account_id = " + p.accountId + "\n" +
-        "sso_role_name = " + p.role + "\n" +
-        "region = " + (p.region || "");
-    }
-  });
-  card.append(panel);
-  return card;
-}
-
-function renderAwsEnvRow(e) {
-  const row = el("div", "awsenv-row");
-  const inf = el("div", "awsenv-info");
-  const title = el("div", "awsenv-envname");
-  title.append(el("span", "awsenv-tenant", e.tenant));
-  title.append(el("span", "awsenv-backend", e.backend));
-  inf.append(title);
-  const sub = el("div", "awsenv-meta");
-  sub.append(el("span", "awsenv-sub", e.region));
-  if (e.profileMissing) sub.append(el("span", "awsenv-sub", "profile not pulled"));
-  inf.append(sub);
-  row.append(inf);
-  const open = el("button", "btn-ghost", "Open rcf");
-  open.title = "Open rcf for " + e.backend + " / " + e.tenant
-    + " (profile " + e.profile + ", region " + e.region + ")";
-  open.addEventListener("click", () => openAwsTerminal(e.name, open));
-  row.append(open);
-  return row;
-}
-
-async function openAwsProfileTerminal(profile, btn) {
-  const label = btn.textContent;
-  btn.disabled = true; btn.textContent = "Opening…";
-  try {
-    const res = await api("/api/aws/profile-terminal", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ profile }),
-    });
-    if (res.ok) toast("Terminal opened: " + profile, "ok", "SSO-logs in if the session expired");
-    else toast("Could not open terminal", "err", res.error || "");
-  } catch (e) { toast("Request failed", "err", String(e)); }
-  finally { btn.disabled = false; btn.textContent = label; }
-}
-
-async function awsRefresh(btn) {
-  const label = btn.textContent;
-  btn.disabled = true; btn.textContent = "Refreshing…";
-  try {
-    const res = await api("/api/aws/pull", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    if (res.ok) {
-      let envMsg = res.profiles + " profiles";
-      try {
-        const s = await api("/api/aws/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-        if (s.ok) envMsg += "  ·  " + s.count + " envs from wiki";
-      } catch (e) { /* env sync optional */ }
-      toast("Refreshed " + res.accounts + " accounts", "ok", envMsg);
-      renderAwsView();
-    }
-    else if (res.needLogin) toast("Not signed in", "err", "AWS SSO login first, then Refresh");
-    else toast("Refresh failed", "err", res.error || "");
-  } catch (e) { toast("Request failed", "err", String(e)); }
-  finally { btn.disabled = false; btn.textContent = label; }
-}
-
-function warnRow(text) {
-  const d = el("div", "aws-warn");
-  d.append(el("span", "aws-warn-ic", "⚠"));
-  d.append(el("span", null, text));
-  return d;
-}
-
-function renderAwsEnv(e) {
-  const card = el("div", "awsenv");
-  card.dataset.text = (e.name + " " + e.client + " " + e.profile + " " + e.backend + " " + e.tenant + " " + (e.account || "")).toLowerCase();
-  const info = el("div", "awsenv-info");
-  info.append(el("div", "awsenv-name", e.name));
-  const meta = el("div", "awsenv-meta");
-  meta.append(el("span", "awsenv-tag", e.profile));
-  if (e.tenant) meta.append(el("span", "awsenv-sub", e.tenant));
-  if (e.region) meta.append(el("span", "awsenv-sub", e.region));
-  info.append(meta);
-  card.append(info);
-  const open = el("button", "btn-primary", "Open terminal");
-  open.title = "cd rcf · SSO login if needed · AWS_PROFILE=" + e.profile
-    + (e.backend ? " · " + e.backend : "") + (e.tenant ? "/" + e.tenant : "") + " · rcx";
-  open.addEventListener("click", () => openAwsTerminal(e.name, open));
-  card.append(open);
-  return card;
-}
-
-async function openAwsTerminal(name, btn) {
-  const label = btn.textContent;
-  btn.disabled = true; btn.textContent = "Opening…";
-  try {
-    const res = await api("/api/aws/terminal", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    if (res.ok) toast("Opening terminal: " + name, "ok", "SSO-logs in if needed, then runs rcx");
-    else toast("Could not open terminal", "err", res.error || "");
-  } catch (e) { toast("Request failed", "err", String(e)); }
-  finally { btn.disabled = false; btn.textContent = label; }
-}
-
-async function awsLogin(btn) {
-  const label = btn.textContent;
-  btn.disabled = true; btn.textContent = "Opening…";
-  try {
-    const res = await api("/api/aws/login", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    if (res.ok) toast("AWS SSO login opened in a terminal", "ok", "finish it in the browser if prompted");
-    else toast("Could not open login", "err", res.error || "");
-  } catch (e) { toast("Request failed", "err", String(e)); }
-  finally { btn.disabled = false; btn.textContent = label; }
-}
-
-async function awsPull(btn, statusEl) {
-  const label = btn.textContent;
-  btn.disabled = true; btn.textContent = "Pulling…";
-  try {
-    const res = await api("/api/aws/pull", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    if (res.ok) {
-      toast("Created " + res.profiles + " profiles from " + res.accounts + " AWS accounts", "ok");
-      if (statusEl) fillAwsStatus(statusEl);
-    } else if (res.needLogin) {
-      toast("Not signed in", "err", "Press “AWS SSO login” first, finish it in the browser, then Pull again");
-    } else {
-      toast("Pull failed", "err", res.error || "");
-    }
-  } catch (e) { toast("Request failed", "err", String(e)); }
-  finally { btn.disabled = false; btn.textContent = label; }
-}
-
-async function fillAwsStatus(statusEl) {
-  statusEl.innerHTML = "";
-  let d;
-  try { d = await api("/api/aws/accounts"); } catch (e) { statusEl.append(el("span", "jk-warn", "⚠ status unavailable")); return; }
-  if (!d || !d.ok) { statusEl.append(el("span", "jk-warn", "⚠ status unavailable")); return; }
-  statusEl.append(d.loggedIn
-    ? el("span", "jk-ok", "✓ signed in to AWS SSO")
-    : el("span", "jk-warn", "⚠ not signed in — press AWS SSO login"));
-  const n = (d.profiles || []).length;
-  if (n) statusEl.append(el("span", "set-dim", "  ·  " + n + " profiles created"
-    + (d.generatedAt ? " (" + d.generatedAt.replace("T", " ") + ")" : "")));
-}
-
-// AWS SSO login profile — defaulted non-private values live in Settings; the app
-// pulls the accounts from SSO and creates the profiles (no local-config lookup).
-function buildAwsSection(data) {
-  const s = (data.settings || {});
-  const sec = setSection("AWS",
-    "Sign in to AWS SSO and let the launcher pull your accounts and create the profiles. "
-    + "No profiles are read from your local AWS config.");
-
-  const status = el("div", "set-status");
-  sec.append(status);
-  fillAwsStatus(status);
-
-  const startUrl = el("input", "jk-input jk-urlinput"); startUrl.value = s.aws_sso_start_url || "";
-  const region = el("input", "jk-input"); region.value = s.aws_sso_region || "";
-  const session = el("input", "jk-input"); session.value = s.aws_sso_session || "";
-
-  const save = el("button", "btn-ghost", "Save");
-  save.addEventListener("click", async () => {
-    save.disabled = true;
-    try {
-      const r = await api("/api/settings", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          aws_sso_start_url: startUrl.value.trim(),
-          aws_sso_region: region.value.trim(),
-          aws_sso_session: session.value.trim(),
-        }),
-      });
-      if (r.ok) { toast("AWS login profile saved", "ok"); }
-      else toast("Save failed", "err", r.error || "");
-    } catch (e) { toast("Save failed", "err", String(e)); }
-    finally { save.disabled = false; }
-  });
-
-  const login = el("button", "btn-primary", "⎋ AWS SSO login");
-  login.title = "Open a terminal and run aws sso login (browser opens once)";
-  login.addEventListener("click", () => awsLogin(login));
-  const pull = el("button", "btn-ghost", "Pull accounts & create profiles");
-  pull.title = "List every account/role you can access from AWS SSO and write them as profiles";
-  pull.addEventListener("click", () => awsPull(pull, status));
-
-  const form = el("div", "set-form");
-  const hint = el("div", "jk-hint");
-  hint.textContent = "These are the non-private SSO values (defaulted). Login opens the browser once; "
-    + "Pull then lists your accounts from AWS and creates one profile per account/role.";
-  form.append(labelRow("SSO start URL", startUrl), labelRow("SSO region", region),
-    labelRow("Session name", session), hint,
-    btnRow([login, pull, save]));
-  sec.append(form);
-  return sec;
-}
-
-function btnRow(buttons) {
-  const row = el("div", "certcard-actions");
-  for (const b of buttons) row.append(b);
-  return row;
-}
-
 /* ---- Settings (credentials + dynamic sources) ---- */
 async function renderSettingsView() {
   const main = $("#main");
@@ -1629,7 +1259,6 @@ async function renderSettingsView() {
   body.append(buildThemeSection());
   body.append(buildDisplaySection());
   body.append(buildBrowserSection(data));
-  body.append(buildAwsSection(data));
   body.append(buildCertsSection(data));
   body.append(buildSourcesSection(data));
 }
@@ -1992,6 +1621,341 @@ function renderLink(env, link) {
   return b;
 }
 
+/* ---- AWS: ECS clusters grouped by env, with the image running in each ---- */
+function stopAwsPoll() { if (awsPoll) { clearTimeout(awsPoll); awsPoll = null; } }
+
+function awsWhen(iso) {
+  if (!iso) return "never";
+  try {
+    const d = new Date(iso);
+    const mins = Math.round((Date.now() - d.getTime()) / 60000);
+    if (mins < 1) return "just now";
+    if (mins < 60) return mins + " min ago";
+    if (mins < 60 * 24) return Math.round(mins / 60) + " h ago";
+    return d.toLocaleDateString();
+  } catch { return iso; }
+}
+
+async function renderAwsView() {
+  stopAwsPoll();
+  const main = $("#main");
+  main.innerHTML = "";
+  $("#filter").placeholder = awsProfile
+    ? "Filter images, apps, clusters…  (/ to focus)"
+    : "Filter accounts…  (/ to focus)";
+
+  const head = el("div", "view-head");
+  const back = el("button", "backbtn", awsProfile ? "← Accounts" : "← Clients");
+  back.addEventListener("click", () => {
+    if (awsProfile) { awsProfile = null; renderAwsView(); }
+    else showPicker();
+  });
+  head.append(back);
+  head.append(el("h1", "page-title", awsProfile ? awsProfile : "AWS"));
+  head.append(el("span", "count", awsProfile ? "running images" : "accounts"));
+  main.append(head);
+
+  const body = el("div", "aws-body");
+  main.append(body);
+  body.append(el("div", "empty", "Loading…"));
+
+  if (!awsProfile) await renderAwsAccounts(body);
+  else await renderAwsAccount(body, awsProfile);
+}
+
+async function renderAwsAccounts(body) {
+  let res;
+  try { res = await api("/api/aws/accounts"); }
+  catch (e) { body.innerHTML = ""; body.append(el("div", "empty", "Request failed: " + e)); return; }
+  body.innerHTML = "";
+  const accs = (res && res.accounts) || [];
+  if (!accs.length) {
+    body.append(el("div", "empty", "No AWS profiles found in ~/.aws/config."));
+    return;
+  }
+  body.append(el("p", "aws-hint",
+    "Pick an account to pull its ECS clusters and show the container image running in each, grouped by environment."));
+  const grid = el("div", "pickgrid");
+  for (const a of accs) {
+    const card = el("button", "clientcard aws-acct");
+    card.dataset.text = (a.profile + " " + a.account_id + " " + a.role).toLowerCase();
+    card.append(el("div", "cc-name", a.profile));
+    card.append(el("div", "cc-count", "account " + (a.account_id || "—")));
+    if (a.cache && a.cache.runningImages != null) {
+      card.append(el("div", "cc-sub",
+        a.cache.runningImages + " images · " + a.cache.runningClusters +
+        " live clusters · " + awsWhen(a.cache.scannedAt)));
+    } else {
+      card.append(el("div", "cc-sub", a.role + " · not scanned yet"));
+    }
+    card.addEventListener("click", () => { awsProfile = a.profile; renderAwsView(); });
+    grid.append(card);
+  }
+  body.append(grid);
+}
+
+async function renderAwsAccount(body, profile) {
+  body.innerHTML = "";
+  const bar = el("div", "aws-toolbar");
+  const status = el("div", "aws-status");
+  const content = el("div", "aws-content");
+  body.append(bar, status, content);
+  await refreshAwsAccount(profile, bar, status, content);
+}
+
+async function refreshAwsAccount(profile, bar, status, content) {
+  let res;
+  try { res = await api("/api/aws/data?profile=" + encodeURIComponent(profile)); }
+  catch (e) { status.innerHTML = ""; status.append(el("span", "aws-warn", "Request failed: " + e)); return; }
+  const scan = res.scan || {};
+  const data = res.data;
+
+  bar.innerHTML = "";
+  const scanBtn = el("button", "btn primary", data ? "Rescan" : "Scan account");
+  scanBtn.disabled = !!scan.running;
+  scanBtn.addEventListener("click", () => startAwsScan(profile, bar, status, content));
+  bar.append(scanBtn);
+  const loginBtn = el("button", "btn", "AWS SSO login");
+  loginBtn.addEventListener("click", () => awsLogin(profile));
+  bar.append(loginBtn);
+  if (data) bar.append(el("span", "aws-meta",
+    "account " + (data.account_id || "") + " · " +
+    ((data.regions && data.regions.length) ? data.regions.join(", ") : data.region)));
+
+  status.innerHTML = "";
+  if (scan.running) {
+    const total = scan.total || 0, done = scan.done || 0;
+    status.append(el("span", "aws-prog",
+      total ? ("Scanning… " + done + "/" + total + " live clusters")
+            : "Scanning… listing clusters"));
+    const track = el("div", "aws-bar");
+    const fill = el("div", "aws-bar-fill");
+    fill.style.width = (total ? Math.round(done / total * 100) : 8) + "%";
+    track.append(fill);
+    status.append(track);
+  } else if (scan.needLogin || scan.error === "login") {
+    status.append(el("span", "aws-warn",
+      "SSO token expired — click “AWS SSO login”, approve in the browser, then Scan."));
+  } else if (scan.error) {
+    status.append(el("span", "aws-warn", "Scan failed: " + scan.error));
+  } else if (data) {
+    status.append(el("span", "aws-meta",
+      data.runningImages + " running images · " + data.runningClusters +
+      " live of " + data.clusterTotal + " clusters · scanned " + awsWhen(data.scannedAt)));
+  }
+
+  content.innerHTML = "";
+  if (data) renderAwsEnvs(content, data);
+  else if (!scan.running && !scan.needLogin && scan.error !== "login" && !scan.error) {
+    content.append(el("div", "empty",
+      "No scan yet. Click “Scan account” — the first scan takes ~15–40s."));
+  }
+
+  if (scan.running) {
+    stopAwsPoll();
+    awsPoll = setTimeout(() => refreshAwsAccount(profile, bar, status, content), 1300);
+  } else {
+    stopAwsPoll();
+  }
+}
+
+async function startAwsScan(profile, bar, status, content) {
+  try {
+    const r = await api("/api/aws/scan", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile }),
+    });
+    if (!r.ok) { toast("Scan failed", "err", r.error || ""); return; }
+  } catch (e) { toast("Scan request failed", "err", String(e)); return; }
+  refreshAwsAccount(profile, bar, status, content);
+}
+
+async function awsLogin(profile) {
+  toast("Opening AWS SSO login in your browser…", "info");
+  try {
+    const r = await api("/api/aws/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile }),
+    });
+    if (r.ok) toast("Approve the login in your browser, then Scan", "ok");
+    else toast("Could not launch login", "err", r.message || "");
+  } catch (e) { toast("Login request failed", "err", String(e)); }
+}
+
+function renderAwsEnvs(content, data) {
+  const envs = data.envs || {};
+  const keys = Object.keys(envs);
+  if (!keys.length) {
+    content.append(el("div", "empty", "No running tasks found in this account."));
+    return;
+  }
+  const multiRegion = (data.regions || []).length > 1;
+  const acctRegion = (data.regions && data.regions[0]) || data.region || "";
+  for (const k of keys) {
+    const sec = el("section", "aws-env");
+    sec.dataset.bucket = k;
+    const h = el("div", "bucket-head");
+    h.append(el("h2", null, k));
+    h.append(el("span", "count", String(envs[k].length)));
+    sec.append(h);
+    const grid = el("div", "aws-grid");
+    for (const item of envs[k]) {
+      item._region = item.region || acctRegion;  // fallback for pre-region caches
+      grid.append(renderAwsItem(item, multiRegion));
+    }
+    sec.append(grid);
+    content.append(sec);
+  }
+}
+
+// repo (dim) + tag (highlighted) pair for an image ref like "rle-api:master-2.8.1"
+function awsImageEl(img, cls) {
+  const wrap = el("span", "aws-img" + (cls ? " " + cls : ""));
+  const colon = (img || "").indexOf(":");
+  const repo = colon === -1 ? (img || "") : img.slice(0, colon);
+  const tag = colon === -1 ? "" : img.slice(colon + 1);
+  wrap.append(el("span", "aws-repo", repo));
+  if (tag) wrap.append(el("span", "aws-tag", tag));
+  return wrap;
+}
+
+function awsCopyBtn(value) {
+  const cp = el("button", "aws-copy", "copy");
+  cp.title = "Copy";
+  cp.addEventListener("click", (e) => { e.stopPropagation(); copyText(value, cp); });
+  return cp;
+}
+
+function awsKV(label, value, copyable) {
+  const row = el("div", "aws-kv");
+  row.append(el("span", "aws-kv-label", label));
+  row.append(el("span", "aws-kv-val", value || "—"));
+  if (copyable && value) row.append(awsCopyBtn(value));
+  return row;
+}
+
+// Each running cluster is an expander: collapsed shows the app + its image +
+// task count; opened shows the task definition, every container (app + sidecars)
+// with its image, and the deploy details a developer wants.
+function renderAwsItem(item, multiRegion) {
+  const containers = (item.containers && item.containers.length)
+    ? item.containers
+    : (item.images || []).map(i => ({ name: "", image: i }));
+  const card = el("details", "aws-item");
+  card.dataset.text = (item.name + " " + item.app + " " + item.service + " " +
+    item.cluster + " " + (item.taskdef || "") + " " + (item.region || "") + " " +
+    (item.images || []).join(" ")).toLowerCase();
+
+  const sum = el("summary", "aws-sum");
+  const left = el("div", "aws-sum-left");
+  left.append(el("span", "aws-app-name", item.name || item.service));
+  if (item.app) left.append(awsImageEl(item.app));
+  sum.append(left);
+  const right = el("div", "aws-sum-right");
+  const n = item.count || 0;
+  right.append(el("span", "aws-badge", n + (n === 1 ? " task" : " tasks")));
+  if (item.launchType) right.append(el("span", "aws-chip", item.launchType));
+  if (multiRegion && item.region) right.append(el("span", "aws-chip region", item.region));
+  sum.append(right);
+  card.append(sum);
+
+  const body = el("div", "aws-detail");
+  body.append(awsKV("Cluster", item.cluster, true));
+  if (item.region) body.append(awsKV("Region", item.region, false));
+  body.append(awsKV("Service", item.service, true));
+  body.append(awsKV("Task def", item.taskdef, true));
+  const spec = [];
+  if (item.launchType) spec.push(item.launchType);
+  if (item.cpu) spec.push(item.cpu + " cpu");
+  if (item.memory) spec.push(item.memory + " mem");
+  spec.push(n + (n === 1 ? " instance running" : " instances running"));
+  body.append(awsKV("Running", spec.join(" · "), false));
+
+  body.append(el("div", "aws-cont-head", "Containers (" + containers.length + ")"));
+  for (const c of containers) {
+    const row = el("div", "aws-cont");
+    const isApp = c.image === item.app;
+    const name = el("span", "aws-cont-name" + (isApp ? " app" : ""), c.name || "—");
+    if (isApp) name.title = "app container";
+    row.append(name);
+    row.append(awsImageEl(c.image));
+    if (c.image) row.append(awsCopyBtn(c.image));
+    body.append(row);
+  }
+
+  // Environment variables from the task definition, loaded on first expand.
+  const envBox = el("div", "aws-envbox");
+  body.append(envBox);
+  card.append(body);
+
+  const region = item.region || item._region || "";
+  let loaded = false;
+  card.addEventListener("toggle", () => {
+    if (card.open && !loaded) {
+      loaded = true;
+      loadAwsTaskdef(awsProfile, region, item.taskdef, envBox);
+    }
+  });
+  return card;
+}
+
+async function loadAwsTaskdef(profile, region, taskdef, box) {
+  box.innerHTML = "";
+  box.append(el("div", "aws-cont-head", "Environment"));
+  const loading = el("div", "aws-env-note", "Loading task-definition env…");
+  box.append(loading);
+  if (!taskdef || !region) { loading.textContent = "No task definition / region to load."; return; }
+  let res;
+  try {
+    res = await api("/api/aws/taskdef?profile=" + encodeURIComponent(profile) +
+      "&region=" + encodeURIComponent(region) +
+      "&taskdef=" + encodeURIComponent(taskdef));
+  } catch (e) { loading.className = "aws-warn"; loading.textContent = "Could not load env: " + e; return; }
+  if (!res.ok) {
+    loading.className = "aws-warn";
+    loading.textContent = res.needLogin
+      ? "SSO token expired — click “AWS SSO login”, then reopen this card."
+      : ("Could not load env: " + (res.error || ""));
+    return;
+  }
+  loading.remove();
+  renderTaskdefEnv(box, res.taskdef);
+}
+
+function renderTaskdefEnv(box, td) {
+  let any = false;
+  for (const c of (td.containers || [])) {
+    const env = c.environment || [], secrets = c.secrets || [], files = c.environmentFiles || [];
+    if (!env.length && !secrets.length && !files.length) continue;
+    any = true;
+    const sec = el("div", "aws-envc");
+    const bits = [];
+    if (env.length) bits.push(env.length + " env");
+    if (secrets.length) bits.push(secrets.length + " secret" + (secrets.length > 1 ? "s" : ""));
+    sec.append(el("div", "aws-envc-name", c.name + "  (" + bits.join(", ") + ")"));
+    for (const e of env) {
+      const row = el("div", "aws-envrow");
+      row.append(el("span", "aws-envk", e.name));
+      row.append(el("span", "aws-enveq", "="));
+      row.append(el("span", "aws-envv", e.value));
+      row.append(awsCopyBtn(e.value));
+      sec.append(row);
+    }
+    for (const s of secrets) {
+      const row = el("div", "aws-envrow secret");
+      row.append(el("span", "aws-envk", s.name));
+      row.append(el("span", "aws-enveq", "→"));
+      const v = el("span", "aws-envv secretref", s.from);
+      v.title = "secret reference — value not fetched";
+      row.append(v);
+      sec.append(row);
+    }
+    for (const f of files) sec.append(el("div", "aws-envfile", "env file: " + f));
+    box.append(sec);
+  }
+  if (!any) box.append(el("div", "aws-env-note", "No environment variables in this task definition."));
+}
+
 /* ---- navigation (hash-driven, so clients are bookmarkable) ---- */
 function selectClient(name) { location.hash = encodeURIComponent(name); }
 function showPicker() { location.hash = ""; }
@@ -2102,14 +2066,20 @@ function applyFilter(q) {
       sec.classList.toggle("hidden", !anyVisible);
     });
   } else if (selected === AWS_KEY) {
-    document.querySelectorAll(".awsacct").forEach(card => {
-      card.classList.toggle("hidden", !!q && !card.dataset.text.includes(q));
-    });
-    document.querySelectorAll(".aws-group").forEach(sec => {
-      const anyVisible = [...sec.querySelectorAll(".awsacct")]
-        .some(c => !c.classList.contains("hidden"));
-      sec.classList.toggle("hidden", !anyVisible);
-    });
+    if (!awsProfile) {
+      document.querySelectorAll(".aws-acct").forEach(card => {
+        card.classList.toggle("hidden", !!q && !card.dataset.text.includes(q));
+      });
+    } else {
+      document.querySelectorAll(".aws-item").forEach(card => {
+        card.classList.toggle("hidden", !!q && !card.dataset.text.includes(q));
+      });
+      document.querySelectorAll(".aws-env").forEach(sec => {
+        const anyVisible = [...sec.querySelectorAll(".aws-item")]
+          .some(c => !c.classList.contains("hidden"));
+        sec.classList.toggle("hidden", !anyVisible);
+      });
+    }
   } else if (selected) {
     document.querySelectorAll(".envcard").forEach(card => {
       card.classList.toggle("hidden", !!q && !card.dataset.text.includes(q));

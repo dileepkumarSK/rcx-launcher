@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
 
@@ -36,13 +37,6 @@ JENKINS_JOBS_CACHE = os.path.join(HERE, ".jenkins_jobs_cache.json")
 SETTINGS_PATH = os.path.join(HERE, "settings.json")
 GITHUB_PATH = os.path.join(HERE, "github.json")
 SYNC_SCRIPT = os.path.join(HERE, "sync_wiki.py")
-AWS_ENVS_PATH = os.path.join(HERE, "aws_envs.json")
-# Env list is built from REAL sources (GitHub wiki backend/tenant table + the
-# AWS-pulled profiles) so it works without anyone's bashrc aliases.
-AWS_SYNC_SCRIPT = os.path.join(HERE, "sync_wiki_envs.py")
-AWS_ACCOUNTS_PATH = os.path.join(HERE, "aws_accounts.json")
-AWS_CONFIG_PATH = os.path.expanduser("~/.aws/config")
-AWS_SSO_CACHE = os.path.expanduser("~/.aws/sso/cache")
 DEFAULT_PORT = 8766
 
 # Dynamic configuration (overridable via settings.json, no code edits needed).
@@ -54,11 +48,6 @@ DEFAULT_SETTINGS = {
     "kafka_certs_dir": "~/SOFT/kafka",   # local folder of downloaded Kafka cert bundles
     "mongo_certs_dir": "~/SOFT/mongo",   # local folder of downloaded Mongo cert bundles
     "certs_search_home": False,          # scan the whole home dir instead of the folders above
-    # AWS SSO login profile — non-private defaults; the app pulls accounts/roles from
-    # SSO and creates the AWS profiles itself (no dependence on a pre-existing config).
-    "aws_sso_start_url": "https://loyaltymethods.awsapps.com/start",
-    "aws_sso_region": "us-west-2",
-    "aws_sso_session": "login",
 }
 
 
@@ -75,8 +64,7 @@ def load_settings():
 def save_settings(data):
     cfg = load_settings()
     for k in ("github_org", "wiki_url", "jenkins_host_suffix",
-              "kafka_certs_dir", "mongo_certs_dir",
-              "aws_sso_start_url", "aws_sso_region", "aws_sso_session"):
+              "kafka_certs_dir", "mongo_certs_dir"):
         if data.get(k):
             cfg[k] = str(data[k]).strip()
     if data.get("browser") in ("chrome", "default"):
@@ -755,301 +743,404 @@ def open_url(url):
 
 
 # ---------------------------------------------------------------------------
-# AWS / rcx environments
-#
-# The launcher owns its own environment list (aws_envs.json, seeded once from the
-# user's shell recipes by sync_aws_envs.py) and builds the `rcx` login/run command
-# itself — it never invokes the shell aliases at runtime. Each env opens a local
-# terminal that (a) logs into AWS SSO only if the token is expired, then (b) runs
-# rcx for that profile/region/backend/tenant inside the rcf venv.
+# AWS / ECS: pull every ECS cluster in an account, group by environment, and
+# report the container image actually running in each one. Read-only: we only
+# call the ECS/STS describe/list APIs. SSO is shared (one `aws sso login`
+# covers every profile that uses the same sso-session).
 # ---------------------------------------------------------------------------
-TERMINALS = ("gnome-terminal", "konsole", "tilix", "xfce4-terminal",
-             "x-terminal-emulator", "xterm")
+AWS_REGION = "us-west-2"
+# Different accounts deploy ECS to different regions (e.g. sei → us-west-2,
+# bp-prod → us-east-2), so a scan probes these and scans every region that
+# actually has clusters, rather than trusting the profile's configured region.
+CANDIDATE_REGIONS = [
+    "us-west-2", "us-east-1", "us-east-2", "us-west-1",
+    "eu-west-1", "eu-west-2", "eu-central-1", "ca-central-1",
+    "ap-south-1", "ap-southeast-1", "ap-southeast-2", "ap-northeast-1",
+]
+AWS_CONFIG_PATH = os.path.expanduser("~/.aws/config")
+CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "rcx-launcher")
+ECS_CACHE_DIR = os.path.join(CACHE_DIR, "ecs")
+
+# Containers that ride along with every app task — not the thing we deployed.
+SIDECAR_REPOS = {
+    "reverse-proxy", "haproxy", "aws-for-fluent-bit", "fluent-bit",
+    "log-router", "xray-daemon", "aws-otel-collector", "cloudwatch-agent",
+    "datadog-agent", "envoy", "ecs-exporter", "thanos-sidecar", "thanos",
+    "prometheus", "node-exporter", "otel-collector",
+}
+
+# Scan progress, shared between the background worker and the poll endpoint.
+_SCANS = {}                 # profile -> {running, total, done, error, needLogin, startedAt}
+_SCAN_LOCK = threading.Lock()
+
+# Task-definition env, fetched on demand when a card is expanded. Kept only in
+# process memory (never written to the on-disk cache) because env values can
+# hold sensitive config; it clears on server restart.
+_TASKDEF_CACHE = {}         # (profile, region, taskdef) -> parsed dict
+_TASKDEF_LOCK = threading.Lock()
 
 
-def load_aws_envs():
+class AwsError(Exception):
+    """An aws CLI call failed for a non-auth reason."""
+
+
+class AwsAuthError(Exception):
+    """SSO token missing/expired — the user needs to `aws sso login`."""
+
+
+def aws_profiles():
+    """Every [profile NAME] block in ~/.aws/config, with its SSO account/role."""
+    out = []
     try:
-        with open(AWS_ENVS_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-    except (FileNotFoundError, ValueError):
-        return {"envs": [], "rcf_dir": "", "venv_activate": "venv/bin/activate",
-                "sso_session": "login", "start_url": "", "missing": True}
-    data.setdefault("envs", [])
-    data.setdefault("venv_activate", "venv/bin/activate")
-    data.setdefault("sso_session", "login")
-    return data
-
-
-def aws_profiles_from_config():
-    """Account id / role / region per profile, read from ~/.aws/config (no secrets)."""
-    out = {}
-    try:
-        with open(os.path.expanduser("~/.aws/config"), encoding="utf-8") as f:
+        with open(AWS_CONFIG_PATH, encoding="utf-8") as f:
             txt = f.read()
     except OSError:
         return out
-    for m in re.finditer(r"(?m)^\[profile\s+([^\]]+)\]\s*$", txt):
-        name = m.group(1).strip()
-        block = txt[m.end():]
-        nxt = block.find("\n[")
-        block = block[:nxt] if nxt != -1 else block
-        def g(k):
-            mm = re.search(r"(?m)^\s*" + k + r"\s*=\s*(\S+)", block)
-            return mm.group(1).strip() if mm else ""
-        out[name] = {"account": g("sso_account_id"), "role": g("sso_role_name"),
-                     "region": g("region")}
+    cur = None
+    for line in txt.splitlines():
+        s = line.strip()
+        m = re.match(r"\[profile\s+(.+?)\]\s*$", s)
+        if m:
+            cur = {"name": m.group(1), "account_id": "", "role": "",
+                   "region": "", "sso_session": ""}
+            out.append(cur)
+            continue
+        if s.startswith("["):            # sso-session / default block — not a profile
+            cur = None
+            continue
+        if cur and "=" in s and not s.startswith("#"):
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k == "sso_account_id":
+                cur["account_id"] = v
+            elif k == "sso_role_name":
+                cur["role"] = v
+            elif k == "region":
+                cur["region"] = v
+            elif k == "sso_session":
+                cur["sso_session"] = v
     return out
 
 
-def find_terminal():
-    for t in TERMINALS:
-        exe = shutil.which(t)
-        if exe:
-            return t, exe
-    return None, None
+def aws_accounts():
+    """One profile per AWS account (deduped by account id, preferring the
+    JavaL1Access role so the same account doesn't show up once per role)."""
+    by = {}
+    for p in aws_profiles():
+        key = p["account_id"] or p["name"]
+        cur = by.get(key)
+        if cur is None or (p["role"] == "JavaL1Access" and cur["role"] != "JavaL1Access"):
+            by[key] = p
+    accs = list(by.values())
+    accs.sort(key=lambda p: p["name"].lower())
+    return accs
 
 
-def open_terminal(inner):
-    """Open `inner` (a bash snippet) in a new local terminal window, via an
-    interactive shell, keeping the window open afterwards. Returns (ok, message)."""
-    name, exe = find_terminal()
-    if not exe:
-        return False, "no terminal emulator found (install gnome-terminal)"
-    full = inner + "\nexec bash"
-    if name == "gnome-terminal":
-        argv = [exe, "--", "bash", "-ic", full]
-    else:                                   # konsole / xfce4 / xterm / x-terminal-emulator
-        argv = [exe, "-e", "bash", "-ic", full]
-    return _spawn(argv)
-
-
-def build_rcx_command(env, meta):
-    """The self-contained bash command that opens one rcx environment: set the AWS
-    vars, SSO-login only if the cached token is expired, activate the rcf venv, run
-    rcx. Values are shell-quoted; no shell alias is used."""
-    rcf = meta.get("rcf_dir") or ""
-    activate = meta.get("venv_activate") or "venv/bin/activate"
-    sess = meta.get("sso_session") or "login"
-    profile = env.get("profile") or ""
-    parts = []
-    if rcf:
-        parts.append("cd %s" % shlex.quote(rcf))
-    for k, v in (("AWS_REGION", env.get("region")),
-                 ("RCX_BACKEND", env.get("backend")),
-                 ("RCX_TENANT", env.get("tenant")),
-                 ("AWS_PROFILE", profile)):
-        if v:
-            parts.append("export %s=%s" % (k, shlex.quote(v)))
-    pq = shlex.quote(profile)
-    parts.append('echo "Checking AWS SSO session for profile %s…"' % profile)
-    # Log in only when the cached SSO token is missing/expired.
-    parts.append("aws sts get-caller-identity --profile %s >/dev/null 2>&1 || "
-                 "aws sso login --sso-session %s" % (pq, shlex.quote(sess)))
-    parts.append("source %s" % shlex.quote(activate))
-    parts.append("rcx")
-    return " && ".join(parts)
-
-
-def build_sso_login_command(meta):
-    sess = meta.get("sso_session") or "login"
-    return "aws sso login --sso-session %s" % shlex.quote(sess)
-
-
-# ---- AWS SSO: login config lives in the launcher; accounts/profiles are pulled
-#      from SSO and written by the app (never read from a pre-existing config). ----
-def aws_sso_cfg():
-    s = load_settings()
-    return {
-        "start_url": s.get("aws_sso_start_url") or DEFAULT_SETTINGS["aws_sso_start_url"],
-        "region": s.get("aws_sso_region") or DEFAULT_SETTINGS["aws_sso_region"],
-        "session": s.get("aws_sso_session") or DEFAULT_SETTINGS["aws_sso_session"],
-    }
-
-
-def _aws_access_token(start_url):
-    """The cached SSO access token for this start URL if present and unexpired,
-    else None. The token is a short-lived credential — used only to call AWS SSO
-    on localhost, never logged or returned to the UI."""
-    try:
-        files = glob.glob(os.path.join(AWS_SSO_CACHE, "*.json"))
-    except Exception:
-        return None
-    now = time.time()
-    for f in files:
-        try:
-            with open(f, encoding="utf-8") as fh:
-                d = json.load(fh)
-        except (OSError, ValueError):
-            continue
-        if not d.get("accessToken"):
-            continue
-        su = d.get("startUrl") or ""
-        if su and su != start_url:
-            continue
-        exp = d.get("expiresAt", "")
-        try:
-            e = datetime.datetime.fromisoformat(exp.replace("Z", "+00:00")).timestamp()
-        except Exception:
-            e = 0
-        if e > now:
-            return d["accessToken"]
+def _profile_lookup(name):
+    for p in aws_profiles():
+        if p["name"] == name:
+            return p
     return None
 
 
-def aws_sso_status():
-    cfg = aws_sso_cfg()
-    tok = _aws_access_token(cfg["start_url"])
-    return {"loggedIn": bool(tok), "startUrl": cfg["start_url"],
-            "region": cfg["region"], "session": cfg["session"]}
+def _region_for(name):
+    p = _profile_lookup(name)
+    return (p and p["region"]) or AWS_REGION
 
 
-def _aws(args, token=None, timeout=60):
-    r = subprocess.run(["aws"] + args, capture_output=True, text=True, timeout=timeout)
+def _sso_session_for(name):
+    p = _profile_lookup(name)
+    return (p and p["sso_session"]) or "login"
+
+
+def _aws(args, profile, region=None, timeout=60):
+    """Run a read-only aws CLI command (no shell) and return parsed JSON.
+    Raises AwsAuthError on an expired/missing SSO token, AwsError otherwise."""
+    argv = ["aws"] + list(args) + [
+        "--profile", profile, "--region", region or AWS_REGION, "--output", "json"]
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise AwsError("aws CLI not found — install AWS CLI v2")
+    except subprocess.TimeoutExpired:
+        raise AwsError("aws timed out")
     if r.returncode != 0:
-        raise RuntimeError((r.stderr or r.stdout or "aws failed").strip()[:300])
-    return json.loads(r.stdout) if r.stdout.strip() else {}
+        err = (r.stderr or "").strip()
+        low = err.lower()
+        if any(k in low for k in (
+                "token has expired", "sso", "expired", "credential",
+                "unable to locate credentials", "the security token")):
+            raise AwsAuthError(err or "SSO token expired")
+        raise AwsError(err or "aws command failed")
+    try:
+        return json.loads(r.stdout or "{}")
+    except ValueError:
+        raise AwsError("aws returned non-JSON output")
 
 
-def aws_pull_accounts():
-    """Enumerate every account+role the signed-in user can access, straight from
-    AWS SSO. Returns a list of {accountId, accountName, email, roles:[...]}.
-    Raises RuntimeError('login') if there is no valid SSO token yet."""
-    cfg = aws_sso_cfg()
-    tok = _aws_access_token(cfg["start_url"])
-    if not tok:
-        raise RuntimeError("login")
-    region = cfg["region"]
-    accounts = []
-    data = _aws(["sso", "list-accounts", "--access-token", tok,
-                 "--region", region, "--output", "json"], timeout=60)
-    for a in data.get("accountList", []):
-        aid = a.get("accountId")
-        roles = []
-        try:
-            rd = _aws(["sso", "list-account-roles", "--access-token", tok,
-                       "--account-id", aid, "--region", region, "--output", "json"],
-                      timeout=60)
-            roles = [r.get("roleName") for r in rd.get("roleList", []) if r.get("roleName")]
-        except Exception:
-            roles = []
-        accounts.append({"accountId": aid, "accountName": a.get("accountName", ""),
-                         "email": a.get("emailAddress", ""), "roles": roles})
-    accounts.sort(key=lambda x: x["accountName"].lower())
-    return accounts
-
-
-# Short client aliases so account names map to the names already in use.
-_CLIENT_ALIAS = {"speedway": "spwy"}
-
-
-# When an SSO account grants several roles, create ONE profile named by
-# client+env and use the preferred role for it (the launcher's rcx access).
-_PREFERRED_ROLES = ("JavaL1Access",)
-
-
-def _pick_role(roles):
-    for pref in _PREFERRED_ROLES:
-        for r in roles:
-            if (r or "").lower() == pref.lower():
-                return r
-    return roles[0] if roles else ""
-
-
-def _profile_name(account_name):
-    """A short, recognizable profile name from an SSO account, named by client +
-    env only (NOT by role): a client's Development account → "<client>" (e.g. sei),
-    its Production account → "<client>-prod" (e.g. sei-prod). "AT&T" → att,
-    "7GT" → 7gt. One profile per account."""
-    name = re.sub(r"(?i)^\s*rcx\s+", "", account_name or "").replace("&", "")  # AT&T -> ATT
-    toks = name.split()
-    tier = ""
-    if toks and toks[-1].lower() in ("development", "dev"):
-        toks = toks[:-1]
-    elif toks and toks[-1].lower() in ("production", "prod"):
-        toks = toks[:-1]
-        tier = "prod"
-    client = re.sub(r"[^a-z0-9]+", "-", " ".join(toks).lower()).strip("-")
-    client = _CLIENT_ALIAS.get(client, client) or "rcx"
-    return client + ("-" + tier if tier else "")
-
-
-def ensure_sso_session_config():
-    """Make sure ~/.aws/config has the [sso-session NAME] block the app expects,
-    writing it from the launcher's settings if absent. Only adds; never edits an
-    existing block."""
-    cfg = aws_sso_cfg()
-    name = cfg["session"]
-    os.makedirs(os.path.dirname(AWS_CONFIG_PATH), exist_ok=True)
-    txt = ""
-    if os.path.exists(AWS_CONFIG_PATH):
-        with open(AWS_CONFIG_PATH, encoding="utf-8") as f:
-            txt = f.read()
-    if re.search(r"(?m)^\[sso-session\s+" + re.escape(name) + r"\]\s*$", txt):
+def aws_logged_in(profile):
+    """True if the profile's SSO token is currently valid."""
+    try:
+        _aws(["sts", "get-caller-identity"], profile,
+             region=_region_for(profile), timeout=20)
+        return True
+    except (AwsAuthError, AwsError):
         return False
-    block = ("\n[sso-session %s]\n"
-             "sso_start_url = %s\n"
-             "sso_region = %s\n"
-             "sso_registration_scopes = sso:account:access\n"
-             % (name, cfg["start_url"], cfg["region"]))
-    with open(AWS_CONFIG_PATH, "a", encoding="utf-8") as f:
-        f.write(block)
+
+
+def start_aws_login(profile):
+    """Kick off `aws sso login` (opens the browser for approval)."""
+    sess = _sso_session_for(profile)
+    return _spawn(["aws", "sso", "login", "--sso-session", sess])
+
+
+def _short_arn(arn):
+    return arn.split("/")[-1] if arn else arn
+
+
+def _short_image(img):
+    """254…amazonaws.com/rle-api:master-2.8.1 -> rle-api:master-2.8.1"""
+    return img.rsplit("/", 1)[-1] if img else img
+
+
+def _is_sidecar(image):
+    repo = image.split(":", 1)[0].lower()
+    return repo in SIDECAR_REPOS
+
+
+def cluster_env(short):
+    """Group key from a cluster name: RCX-SEI-Dev-… -> 'SEI-Dev'. This is the
+    env the deploy targets (Dev / Int / Test / Internal / Perf / Prod …)."""
+    parts = short.split("-")
+    if parts and parts[0] == "RCX":
+        if len(parts) >= 3:
+            return parts[1] + "-" + parts[2]
+        if len(parts) == 2:
+            return parts[1]
+    return parts[1] if len(parts) > 1 else short
+
+
+def cluster_app(short):
+    """Human app name from a cluster name: drop the RCX-<client>-<env>- prefix
+    and the Blue/Green colour, e.g. RCX-SEI-Dev-crud-API-Green -> 'crud-API'."""
+    parts = short.split("-")
+    rest = parts[3:] if (parts[:1] == ["RCX"] and len(parts) > 3) else parts
+    rest = [p for p in rest if p not in ("Blue", "Green")]
+    return "-".join(rest) or short
+
+
+def _scan_cluster(profile, region, cluster_short):
+    """Running services in one cluster: [{service, taskdef, images, app, count}]."""
+    try:
+        lt = _aws(["ecs", "list-tasks", "--cluster", cluster_short,
+                   "--desired-status", "RUNNING"], profile, region=region, timeout=40)
+    except AwsError:
+        return []
+    arns = lt.get("taskArns", [])
+    if not arns:
+        return []
+    recs = {}
+    for i in range(0, len(arns), 100):
+        chunk = arns[i:i + 100]
+        try:
+            dt = _aws(["ecs", "describe-tasks", "--cluster", cluster_short,
+                       "--tasks", *chunk], profile, region=region, timeout=60)
+        except AwsError:
+            continue
+        for t in dt.get("tasks", []):
+            grp = (t.get("group", "") or "").replace("service:", "")
+            td = _short_arn(t.get("taskDefinitionArn", ""))
+            conts = [{"name": c.get("name", ""), "image": _short_image(c.get("image", ""))}
+                     for c in t.get("containers", []) if c.get("image")]
+            imgs = [c["image"] for c in conts]
+            key = grp + "|" + td
+            rec = recs.get(key)
+            if rec is None:
+                app = next((im for im in imgs if not _is_sidecar(im)),
+                           imgs[0] if imgs else "")
+                rec = {"service": grp, "taskdef": td,
+                       "launchType": t.get("launchType", ""),
+                       "cpu": t.get("cpu", ""), "memory": t.get("memory", ""),
+                       "containers": conts, "images": imgs, "app": app, "count": 0}
+                recs[key] = rec
+            rec["count"] += 1
+    return list(recs.values())
+
+
+def describe_taskdef(profile, region, taskdef):
+    """The container definitions of one task def, with each container's
+    environment variables (name+value) and secret references (name+source, the
+    secret value itself is never fetched)."""
+    key = (profile, region, taskdef)
+    with _TASKDEF_LOCK:
+        hit = _TASKDEF_CACHE.get(key)
+    if hit is not None:
+        return hit
+    d = _aws(["ecs", "describe-task-definition", "--task-definition", taskdef],
+             profile, region=region, timeout=40)
+    td = d.get("taskDefinition", {})
+    conts = []
+    for c in td.get("containerDefinitions", []):
+        env = sorted(
+            ({"name": e.get("name", ""), "value": e.get("value", "")}
+             for e in c.get("environment", [])),
+            key=lambda x: x["name"].lower())
+        secrets = sorted(
+            ({"name": s.get("name", ""), "from": s.get("valueFrom", "")}
+             for s in c.get("secrets", [])),
+            key=lambda x: x["name"].lower())
+        envfiles = [f.get("value", "") for f in c.get("environmentFiles", [])]
+        conts.append({"name": c.get("name", ""),
+                      "image": _short_image(c.get("image", "")),
+                      "environment": env, "secrets": secrets,
+                      "environmentFiles": envfiles})
+    res = {"family": td.get("family", ""), "revision": td.get("revision"),
+           "cpu": td.get("cpu", ""), "memory": td.get("memory", ""),
+           "containers": conts}
+    with _TASKDEF_LOCK:
+        _TASKDEF_CACHE[key] = res
+    return res
+
+
+def _set_scan(profile, **fields):
+    with _SCAN_LOCK:
+        st = _SCANS.setdefault(profile, {})
+        st.update(fields)
+
+
+def _list_clusters_region(profile, region):
+    """(region, clusterArns) — [] if the region has none or errors (non-auth)."""
+    cl = _aws(["ecs", "list-clusters"], profile, region=region, timeout=40)
+    return region, cl.get("clusterArns", [])
+
+
+def _run_ecs_scan(profile):
+    pref = _region_for(profile)
+    regions = [pref] + [r for r in CANDIDATE_REGIONS if r != pref]
+
+    # Probe every candidate region in parallel; keep the ones with clusters.
+    per_region, auth_failed, any_ok = {}, False, False
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = {ex.submit(_list_clusters_region, profile, r): r for r in regions}
+        for fu in as_completed(futs):
+            try:
+                r, arns = fu.result()
+                any_ok = True
+                if arns:
+                    per_region[r] = arns
+            except AwsAuthError:
+                auth_failed = True
+            except AwsError:
+                pass
+    if auth_failed and not any_ok:
+        _set_scan(profile, running=False, needLogin=True, error="login")
+        return
+
+    # describe-clusters (batches of 100) tells us which clusters have running
+    # tasks, so we only pay the per-cluster task calls for the live ones.
+    running, cluster_total = [], 0        # running = [(region, clusterName)]
+    for r, arns in per_region.items():
+        cluster_total += len(arns)
+        for i in range(0, len(arns), 100):
+            chunk = arns[i:i + 100]
+            try:
+                dc = _aws(["ecs", "describe-clusters", "--clusters", *chunk],
+                          profile, region=r, timeout=60)
+            except AwsError:
+                continue
+            for c in dc.get("clusters", []):
+                if c.get("runningTasksCount", 0) > 0:
+                    running.append((r, c["clusterName"]))
+
+    total = len(running)
+    _set_scan(profile, total=total, done=0)
+    envs, done = {}, 0
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        futs = {ex.submit(_scan_cluster, profile, r, cn): (r, cn)
+                for (r, cn) in running}
+        for fu in as_completed(futs):
+            r, cn = futs[fu]
+            try:
+                svcs = fu.result()
+            except Exception:
+                svcs = []
+            env = cluster_env(cn)
+            app = cluster_app(cn)
+            for s in svcs:
+                envs.setdefault(env, []).append({
+                    "cluster": cn, "region": r, "name": app, "service": s["service"],
+                    "app": s["app"], "images": s["images"],
+                    "containers": s["containers"], "launchType": s["launchType"],
+                    "cpu": s["cpu"], "memory": s["memory"],
+                    "count": s["count"], "taskdef": s["taskdef"],
+                })
+            done += 1
+            _set_scan(profile, done=done)
+
+    for e in envs:
+        envs[e].sort(key=lambda r: (r["name"].lower(), r["service"].lower()))
+    running_images = sum(len(v) for v in envs.values())
+    regions_used = sorted(per_region.keys())
+    data = {
+        "profile": profile,
+        "region": pref,
+        "regions": regions_used,
+        "account_id": (_profile_lookup(profile) or {}).get("account_id", ""),
+        "scannedAt": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "clusterTotal": cluster_total,
+        "runningClusters": total,
+        "idleClusters": cluster_total - total,
+        "runningImages": running_images,
+        "envs": {k: envs[k] for k in sorted(envs)},
+    }
+    _save_ecs_cache(profile, data)
+    _set_scan(profile, running=False, done=total, result="ok")
+
+
+def _scan_safe(profile):
+    try:
+        _run_ecs_scan(profile)
+    except Exception as exc:                     # never leave a scan stuck "running"
+        _set_scan(profile, running=False, error=str(exc))
+
+
+def start_ecs_scan(profile):
+    """Begin a background scan unless one is already running for this profile."""
+    with _SCAN_LOCK:
+        st = _SCANS.get(profile)
+        if st and st.get("running"):
+            return False
+        _SCANS[profile] = {"running": True, "total": 0, "done": 0,
+                           "error": None, "needLogin": False, "startedAt": time.time()}
+    threading.Thread(target=_scan_safe, args=(profile,), daemon=True).start()
     return True
 
 
-def write_aws_profiles(accounts):
-    """Create an AWS profile per account/role in ~/.aws/config. APPEND-ONLY and
-    non-destructive: an existing profile (by name) is left exactly as-is; only
-    genuinely new profiles are appended. Never rewrites or deletes existing text.
-    Returns every profile with an `existed` flag."""
-    cfg = aws_sso_cfg()
-    ensure_sso_session_config()
-    txt = ""
-    if os.path.exists(AWS_CONFIG_PATH):
-        with open(AWS_CONFIG_PATH, encoding="utf-8") as f:
-            txt = f.read()
-    existing = set(re.findall(r"(?m)^\[profile\s+([^\]]+)\]\s*$", txt))
-    profiles, new_blocks, taken = [], [], set()
-    for a in accounts:
-        roles = a.get("roles") or []
-        role = _pick_role(roles)
-        pname = _profile_name(a["accountName"])
-        if pname in taken:                     # two accounts → same client+env name
-            continue
-        taken.add(pname)
-        had = pname in existing
-        profiles.append({"profile": pname, "accountId": a["accountId"],
-                         "accountName": a["accountName"], "role": role,
-                         "roles": roles, "region": cfg["region"], "existed": had})
-        if had:
-            continue                           # never touch an existing profile
-        existing.add(pname)
-        new_blocks.append(
-            "[profile %s]\nsso_session = %s\nsso_account_id = %s\n"
-            "sso_role_name = %s\nregion = %s\n"
-            % (pname, cfg["session"], a["accountId"], role, cfg["region"]))
-    if new_blocks:
-        if txt and not txt.endswith("\n"):
-            txt += "\n"
-        txt += "\n" + "\n".join(new_blocks)
-        with open(AWS_CONFIG_PATH, "w", encoding="utf-8") as f:
-            f.write(txt)
-    return profiles
+def scan_state(profile):
+    with _SCAN_LOCK:
+        return dict(_SCANS.get(profile) or {})
 
 
-def save_aws_accounts(accounts, profiles):
-    data = {"generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            "accounts": accounts, "profiles": profiles}
-    with open(AWS_ACCOUNTS_PATH, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    return data
+def _ecs_cache_path(profile):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", profile)
+    return os.path.join(ECS_CACHE_DIR, safe + ".json")
 
 
-def load_aws_accounts():
+def load_ecs_cache(profile):
     try:
-        with open(AWS_ACCOUNTS_PATH, encoding="utf-8") as f:
+        with open(_ecs_cache_path(profile), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
-        return {"accounts": [], "profiles": []}
+        return None
+
+
+def _save_ecs_cache(profile, data):
+    os.makedirs(ECS_CACHE_DIR, exist_ok=True)
+    tmp = _ecs_cache_path(profile) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, _ecs_cache_path(profile))
 
 
 # ---------------------------------------------------------------------------
@@ -1520,33 +1611,14 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_certs_list()
         elif path == "/api/certs/connect":
             self._handle_certs_connect()
-        elif path == "/api/aws/envs":
-            self._handle_aws_envs()
         elif path == "/api/aws/accounts":
             self._handle_aws_accounts()
+        elif path == "/api/aws/data":
+            self._handle_aws_data()
+        elif path == "/api/aws/taskdef":
+            self._handle_aws_taskdef()
         else:
             self._serve_static(path)
-
-    def _handle_aws_envs(self):
-        meta = load_aws_envs()
-        profs = aws_profiles_from_config()
-        envs = []
-        for e in meta.get("envs", []):
-            p = profs.get(e.get("profile"), {})
-            envs.append({**e, "account": p.get("account", ""),
-                         "role": p.get("role", "")})
-        _, term = find_terminal()
-        self._send_json({
-            "ok": True,
-            "rcfDir": meta.get("rcf_dir", ""),
-            "ssoSession": meta.get("sso_session", "login"),
-            "startUrl": meta.get("start_url", ""),
-            "generatedAt": meta.get("generated_at", ""),
-            "hasTerminal": bool(term),
-            "hasRcf": bool(meta.get("rcf_dir") and os.path.isdir(meta.get("rcf_dir", ""))),
-            "missing": bool(meta.get("missing")),
-            "envs": envs,
-        })
 
     def _handle_certs_list(self):
         q = parse_qs(urlparse(self.path).query)
@@ -1574,6 +1646,79 @@ class Handler(BaseHTTPRequestHandler):
             return
         info = kafka_connect(path) if kind == "kafka" else mongo_connect(path)
         self._send_json({"ok": True, **info})
+
+    # ---- AWS / ECS ----
+    def _handle_aws_accounts(self):
+        accs = []
+        for p in aws_accounts():
+            c = load_ecs_cache(p["name"])
+            accs.append({
+                "profile": p["name"],
+                "account_id": p["account_id"],
+                "role": p["role"],
+                "region": p["region"] or AWS_REGION,
+                "cache": None if not c else {
+                    "scannedAt": c.get("scannedAt"),
+                    "runningClusters": c.get("runningClusters"),
+                    "clusterTotal": c.get("clusterTotal"),
+                    "runningImages": c.get("runningImages"),
+                },
+            })
+        self._send_json({"ok": True, "accounts": accs})
+
+    def _handle_aws_data(self):
+        profile = parse_qs(urlparse(self.path).query).get("profile", [""])[0]
+        if not _profile_lookup(profile):
+            self._send_json({"ok": False, "error": "unknown profile"}, 400)
+            return
+        self._send_json({
+            "ok": True,
+            "profile": profile,
+            "scan": scan_state(profile),
+            "data": load_ecs_cache(profile),
+        })
+
+    def _handle_aws_taskdef(self):
+        q = parse_qs(urlparse(self.path).query)
+        profile = q.get("profile", [""])[0]
+        region = q.get("region", [""])[0]
+        taskdef = q.get("taskdef", [""])[0]
+        if not _profile_lookup(profile):
+            self._send_json({"ok": False, "error": "unknown profile"}, 400)
+            return
+        if region not in CANDIDATE_REGIONS and region != _region_for(profile):
+            self._send_json({"ok": False, "error": "bad region"}, 400)
+            return
+        if not taskdef:
+            self._send_json({"ok": False, "error": "missing taskdef"}, 400)
+            return
+        try:
+            td = describe_taskdef(profile, region, taskdef)
+        except AwsAuthError:
+            self._send_json({"ok": False, "needLogin": True, "error": "login"})
+            return
+        except AwsError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, 502)
+            return
+        self._send_json({"ok": True, "taskdef": td})
+
+    def _handle_aws_scan(self):
+        profile = (self._read_json() or {}).get("profile", "")
+        if not _profile_lookup(profile):
+            self._send_json({"ok": False, "error": "unknown profile"}, 400)
+            return
+        started = start_ecs_scan(profile)
+        self._send_json({"ok": True, "started": started,
+                         "scan": scan_state(profile)})
+
+    def _handle_aws_login(self):
+        profile = (self._read_json() or {}).get("profile", "")
+        if not _profile_lookup(profile):
+            self._send_json({"ok": False, "error": "unknown profile"}, 400)
+            return
+        ok, msg = start_aws_login(profile)
+        self._send_json({"ok": ok, "message": msg,
+                         "session": _sso_session_for(profile)})
 
     def _handle_jenkins_jobs(self):
         cfg = load_jenkins()
@@ -1655,113 +1800,12 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_kafka_add()
         elif path == "/api/pick-folder":
             self._handle_pick_folder()
-        elif path == "/api/aws/terminal":
-            self._handle_aws_terminal()
+        elif path == "/api/aws/scan":
+            self._handle_aws_scan()
         elif path == "/api/aws/login":
             self._handle_aws_login()
-        elif path == "/api/aws/sync":
-            self._handle_aws_sync()
-        elif path == "/api/aws/pull":
-            self._handle_aws_pull()
-        elif path == "/api/aws/profile-terminal":
-            self._handle_aws_profile_terminal()
         else:
             self.send_error(404, "Not found")
-
-    def _handle_aws_terminal(self):
-        name = (self._read_json().get("name") or "").strip()
-        meta = load_aws_envs()
-        env = next((e for e in meta.get("envs", []) if e.get("name") == name), None)
-        if not env:
-            self._send_json({"ok": False, "error": "unknown environment"}, 400)
-            return
-        rcf = meta.get("rcf_dir") or ""
-        if not rcf or not os.path.isdir(rcf):
-            self._send_json({"ok": False,
-                             "error": "rcf project dir not found: %s — re-run sync_aws_envs.py" % (rcf or "(unset)")}, 404)
-            return
-        ok, msg = open_terminal(build_rcx_command(env, meta))
-        self._send_json({"ok": ok, "name": name, "profile": env.get("profile"),
-                         "error": None if ok else msg})
-
-    def _handle_aws_login(self):
-        # The app owns the login config: make sure the sso-session block exists in
-        # ~/.aws/config (written from Settings), then open a terminal to sign in.
-        try:
-            ensure_sso_session_config()
-        except Exception as exc:
-            self._send_json({"ok": False, "error": "could not set up ~/.aws/config: %s" % exc}, 500)
-            return
-        cfg = aws_sso_cfg()
-        ok, msg = open_terminal("aws sso login --sso-session %s" % shlex.quote(cfg["session"]))
-        self._send_json({"ok": ok, "error": None if ok else msg})
-
-    def _handle_aws_accounts(self):
-        st = aws_sso_status()
-        saved = load_aws_accounts()
-        self._send_json({"ok": True, **st,
-                         "accounts": saved.get("accounts", []),
-                         "profiles": saved.get("profiles", []),
-                         "generatedAt": saved.get("generated_at", "")})
-
-    def _handle_aws_profile_terminal(self):
-        prof = (self._read_json().get("profile") or "").strip()
-        known = {p.get("profile") for p in load_aws_accounts().get("profiles", [])}
-        if prof not in known or not prof:
-            self._send_json({"ok": False, "error": "unknown profile"}, 400)
-            return
-        try:
-            ensure_sso_session_config()
-        except Exception:
-            pass
-        # "Open terminal" opens rcf for this profile: set AWS_PROFILE, SSO-login
-        # only if the cached token is expired, activate the rcf venv, run rcx.
-        meta = load_aws_envs()
-        rcf = meta.get("rcf_dir") or ""
-        if not rcf or not os.path.isdir(rcf):
-            self._send_json({"ok": False, "profile": prof,
-                             "error": "rcf project dir not found: %s — re-run sync_aws_envs.py"
-                             % (rcf or "(unset)")}, 404)
-            return
-        ok, msg = open_terminal(build_rcx_command({"profile": prof}, meta))
-        self._send_json({"ok": ok, "profile": prof, "error": None if ok else msg})
-
-    def _handle_aws_pull(self):
-        try:
-            accounts = aws_pull_accounts()
-        except RuntimeError as exc:
-            if str(exc) == "login":
-                self._send_json({"ok": False, "needLogin": True,
-                                 "error": "not signed in — press AWS SSO login first"}, 401)
-                return
-            self._send_json({"ok": False, "error": str(exc)}, 502)
-            return
-        except Exception as exc:
-            self._send_json({"ok": False, "error": str(exc)}, 502)
-            return
-        try:
-            profiles = write_aws_profiles(accounts)
-            save_aws_accounts(accounts, profiles)
-        except Exception as exc:
-            self._send_json({"ok": False, "error": "pulled accounts but could not write profiles: %s" % exc}, 500)
-            return
-        created = sum(1 for p in profiles if not p.get("existed"))
-        self._send_json({"ok": True, "accounts": len(accounts),
-                         "profiles": len(profiles), "created": created})
-
-    def _handle_aws_sync(self):
-        """Rebuild aws_envs.json from the wiki backend/tenant table + pulled profiles."""
-        try:
-            r = subprocess.run([sys.executable, AWS_SYNC_SCRIPT],
-                               capture_output=True, text=True, timeout=30)
-        except Exception as exc:
-            self._send_json({"ok": False, "error": str(exc)}, 500)
-            return
-        if r.returncode != 0:
-            self._send_json({"ok": False, "error": (r.stderr or r.stdout or "sync failed").strip()[-400:]}, 500)
-            return
-        meta = load_aws_envs()
-        self._send_json({"ok": True, "count": len(meta.get("envs", []))})
 
     def _handle_pick_folder(self):
         title = (self._read_json().get("title") or "Choose a folder")[:120]
