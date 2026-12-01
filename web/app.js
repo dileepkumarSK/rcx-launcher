@@ -1636,6 +1636,21 @@ function awsWhen(iso) {
   } catch { return iso; }
 }
 
+// A quiet structural hue per environment (Dev/Int/Test/Internal/Perf/Prod),
+// used only on the env rail + title so the eye can sort by environment.
+const AWS_ENV_HUE = {
+  dev: "var(--accent)", int: "#8250df", integration: "#8250df",
+  test: "var(--amber)", internal: "var(--t-mongo)", perf: "var(--t-ui)",
+  perf2: "var(--t-ui)", prod: "var(--red)", staging: "#0a7ea4", stg: "#0a7ea4",
+  sandbox: "#8b949e", keycloak: "var(--t-kafka)", qa: "#bc4c00",
+};
+function awsEnvToken(key) {
+  const parts = key.split("-");
+  return (parts[parts.length - 1] || key).toLowerCase();
+}
+function awsEnvColor(key) { return AWS_ENV_HUE[awsEnvToken(key)] || "var(--text-faint)"; }
+function awsEnvId(key) { return "awsenv-" + key.replace(/[^A-Za-z0-9]+/g, "_"); }
+
 async function renderAwsView() {
   stopAwsPoll();
   const main = $("#main");
@@ -1791,19 +1806,44 @@ function renderAwsEnvs(content, data) {
   }
   const multiRegion = (data.regions || []).length > 1;
   const acctRegion = (data.regions && data.regions[0]) || data.region || "";
+
+  // Summary strip: the headline count + per-env jump chips.
+  const sum = el("div", "aws-summary");
+  const num = el("div", "aws-sum-num");
+  num.append(el("span", "aws-sum-n", String(data.runningImages)));
+  num.append(el("span", "aws-sum-lbl", "images running"));
+  sum.append(num);
+  const envsStrip = el("div", "aws-sum-envs");
+  for (const k of keys) {
+    const chip = el("button", "aws-sum-chip");
+    chip.style.setProperty("--env", awsEnvColor(k));
+    chip.append(el("span", "aws-sum-dot"));
+    chip.append(el("span", "aws-sum-cname", k));
+    chip.append(el("span", "aws-sum-cct", String(envs[k].length)));
+    chip.addEventListener("click", () => {
+      const t = document.getElementById(awsEnvId(k));
+      if (t) t.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    envsStrip.append(chip);
+  }
+  sum.append(envsStrip);
+  content.append(sum);
+
   for (const k of keys) {
     const sec = el("section", "aws-env");
+    sec.id = awsEnvId(k);
     sec.dataset.bucket = k;
-    const h = el("div", "bucket-head");
-    h.append(el("h2", null, k));
-    h.append(el("span", "count", String(envs[k].length)));
+    sec.style.setProperty("--env", awsEnvColor(k));
+    const h = el("div", "aws-env-head");
+    h.append(el("span", "aws-env-title", k));
+    h.append(el("span", "aws-env-ct", envs[k].length + (envs[k].length === 1 ? " service" : " services")));
     sec.append(h);
-    const grid = el("div", "aws-grid");
+    const list = el("div", "aws-list");
     for (const item of envs[k]) {
       item._region = item.region || acctRegion;  // fallback for pre-region caches
-      grid.append(renderAwsItem(item, multiRegion));
+      list.append(renderAwsItem(item, multiRegion));
     }
-    sec.append(grid);
+    sec.append(list);
     content.append(sec);
   }
 }
@@ -1846,18 +1886,26 @@ function renderAwsItem(item, multiRegion) {
     item.cluster + " " + (item.taskdef || "") + " " + (item.region || "") + " " +
     (item.images || []).join(" ")).toLowerCase();
 
-  const sum = el("summary", "aws-sum");
-  const left = el("div", "aws-sum-left");
-  left.append(el("span", "aws-app-name", item.name || item.service));
-  if (item.app) left.append(awsImageEl(item.app));
-  sum.append(left);
-  const right = el("div", "aws-sum-right");
   const n = item.count || 0;
-  right.append(el("span", "aws-badge", n + (n === 1 ? " task" : " tasks")));
-  if (item.launchType) right.append(el("span", "aws-chip", item.launchType));
-  if (multiRegion && item.region) right.append(el("span", "aws-chip region", item.region));
-  sum.append(right);
-  card.append(sum);
+  const row = el("summary", "aws-row");
+  row.append(el("span", "aws-row-app", item.name || item.service));
+  // version column — the hero: dim repo + bold tag pill, aligned down the page
+  const ver = el("span", "aws-ver");
+  const img = item.app || "";
+  const colon = img.indexOf(":");
+  if (colon !== -1) {
+    ver.append(el("span", "aws-ver-repo", img.slice(0, colon)));
+    ver.append(el("span", "aws-ver-tag", img.slice(colon + 1)));
+  } else {
+    ver.append(el("span", "aws-ver-tag", img || "—"));
+  }
+  row.append(ver);
+  const meta = el("span", "aws-row-meta");
+  meta.append(el("span", "aws-row-tasks", "×" + n));
+  if (item.launchType) meta.append(el("span", "aws-row-launch", item.launchType));
+  if (multiRegion && item.region) meta.append(el("span", "aws-row-rgn", item.region));
+  row.append(meta);
+  card.append(row);
 
   const body = el("div", "aws-detail");
   body.append(awsKV("Cluster", item.cluster, true));
@@ -1934,11 +1982,17 @@ function renderTaskdefEnv(box, td) {
     if (secrets.length) bits.push(secrets.length + " secret" + (secrets.length > 1 ? "s" : ""));
     sec.append(el("div", "aws-envc-name", c.name + "  (" + bits.join(", ") + ")"));
     for (const e of env) {
-      const row = el("div", "aws-envrow");
+      const row = el("div", "aws-envrow" + (e.secret ? " secret" : ""));
       row.append(el("span", "aws-envk", e.name));
       row.append(el("span", "aws-enveq", "="));
-      row.append(el("span", "aws-envv", e.value));
-      row.append(awsCopyBtn(e.value));
+      if (e.secret) {
+        const v = el("span", "aws-envv masked", "•••••••• hidden");
+        v.title = "inline secret value — redacted by the launcher";
+        row.append(v);
+      } else {
+        row.append(el("span", "aws-envv", e.value));
+        row.append(awsCopyBtn(e.value));
+      }
       sec.append(row);
     }
     for (const s of secrets) {

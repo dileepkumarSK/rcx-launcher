@@ -968,10 +968,39 @@ def _scan_cluster(profile, region, cluster_short):
     return list(recs.values())
 
 
+# Redact env var values that are actual inline secrets, so a token/password
+# baked into a task definition never reaches the UI. Values that are only
+# *references* (SSM PARM paths, ARNs, URLs, file paths) are safe config and
+# stay visible — they point at a secret, they are not the secret.
+_SECRET_NAME = re.compile(
+    r"(PASSWORD|PASSWD|PWD|SECRET|TOKEN|APIKEY|API_KEY|ACCESS_KEY|"
+    r"PRIVATE_KEY|PRIVATE|CREDENTIAL|PASSPHRASE|CLIENT_SECRET|SIGNING|"
+    r"ENCRYPTION)", re.I)
+_SECRET_VAL = re.compile(
+    r"^(ghp_|gho_|ghs_|github_pat_|AKIA|ASIA|xox[baprs]-|sk-|eyJ[A-Za-z0-9_-]+\.)")
+_REF_VAL = re.compile(r"^(PARM:|SSM:|arn:aws:|https?://|s3://|/)")
+
+
+def _is_secret_env(name, value):
+    if not value or _REF_VAL.match(value):
+        return False
+    if _SECRET_VAL.match(value) or "-----BEGIN" in value:
+        return True
+    if _SECRET_NAME.search(name or ""):
+        # The name reads like a secret, but skip values that plainly are not:
+        # numbers (e.g. *_TOKEN_SCHEDULER_MILLIS), booleans, and short tokens.
+        v = value.strip()
+        if v.isdigit() or v.lower() in ("true", "false", "none", "null"):
+            return False
+        return len(v) >= 8
+    return False
+
+
 def describe_taskdef(profile, region, taskdef):
     """The container definitions of one task def, with each container's
     environment variables (name+value) and secret references (name+source, the
-    secret value itself is never fetched)."""
+    secret value itself is never fetched). Inline secret values are redacted
+    server-side before they leave this process."""
     key = (profile, region, taskdef)
     with _TASKDEF_LOCK:
         hit = _TASKDEF_CACHE.get(key)
@@ -983,7 +1012,10 @@ def describe_taskdef(profile, region, taskdef):
     conts = []
     for c in td.get("containerDefinitions", []):
         env = sorted(
-            ({"name": e.get("name", ""), "value": e.get("value", "")}
+            ({"name": e.get("name", ""),
+              "value": "" if _is_secret_env(e.get("name", ""), e.get("value", ""))
+                       else e.get("value", ""),
+              "secret": _is_secret_env(e.get("name", ""), e.get("value", ""))}
              for e in c.get("environment", [])),
             key=lambda x: x["name"].lower())
         secrets = sorted(
